@@ -40,6 +40,8 @@ def build_bot(*, load_prefix_commands: bool = True) -> commands.Bot:
 
     @bot.event
     async def on_ready() -> None:
+        """ Atividade pode ser listenning, watching, playing ou streaming. """
+        await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.listening, name=f"{settings.command_prefix}help"))
         LOGGER.info("Logado como %s (ID: %s)", bot.user, bot.user.id if bot.user else "?")
 
     @bot.event
