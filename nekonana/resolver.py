@@ -7,6 +7,7 @@ from typing import Any
 
 import discord
 import spotipy
+from spotipy.exceptions import SpotifyException
 from spotipy.oauth2 import SpotifyClientCredentials
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
@@ -17,7 +18,7 @@ from .models import Stream, Track
 
 SPOTIFY_URL_RE = re.compile(
     r"https?://open\.spotify\.com/(?:intl-[a-z]{2}/)?"
-    r"(?P<kind>track|album|playlist)/(?P<id>[A-Za-z0-9]+)",
+    r"(?P<kind>track|album|playlist|artist)/(?P<id>[A-Za-z0-9]+)",
     re.IGNORECASE,
 )
 
@@ -49,7 +50,12 @@ class MusicResolver:
 
         spotify_match = SPOTIFY_URL_RE.search(query)
         if spotify_match:
-            return await self._resolve_spotify(spotify_match, requested_by)
+            try:
+                return await self._resolve_spotify(spotify_match, requested_by)
+            except SpotifyException as exc:
+                raise ResolverError(
+                    "Nao consegui consultar o Spotify. Verifique o link ou tente novamente."
+                ) from exc
 
         return await self._resolve_youtube(query, requested_by)
 
@@ -63,6 +69,8 @@ class MusicResolver:
                 "no_warnings": True,
             },
         )
+        if data is None:
+            raise ResolverError("Nao encontrei audio para esta faixa.")
 
         if "entries" in data:
             entries = [entry for entry in data["entries"] or [] if entry]
@@ -98,6 +106,11 @@ class MusicResolver:
                 "playlistend": self.settings.max_playlist_items,
             },
         )
+        if data is None:
+            raise ResolverError(
+                "Nao consegui processar esse link. Verifique se e um link "
+                "valido do YouTube ou Spotify."
+            )
 
         entries = data.get("entries")
         if entries:
@@ -122,11 +135,29 @@ class MusicResolver:
         if self._spotify is None:
             raise ResolverError(
                 "Links do Spotify precisam de SPOTIFY_CLIENT_ID e "
-                "SPOTIFY_CLIENT_SECRET no .env."
+                "SPOTIFY_CLIENT_SECRET."
             )
 
         kind = match.group("kind")
         spotify_id = match.group("id")
+
+        if kind == "artist":
+            top_tracks = await asyncio.to_thread(
+                self._spotify.artist_top_tracks,
+                spotify_id,
+                country="BR",
+            )
+            tracks = [
+                self._track_from_spotify(item, requested_by)
+                for item in top_tracks.get("tracks", [])[
+                    : self.settings.max_playlist_items
+                ]
+            ]
+
+            if not tracks:
+                raise ResolverError("Nao encontrei musicas populares para esse artista.")
+
+            return tracks
 
         if kind == "track":
             track = await asyncio.to_thread(self._spotify.track, spotify_id)
@@ -155,8 +186,8 @@ class MusicResolver:
             if item.get("track")
         ]
 
-    async def _extract(self, query: str, options: dict[str, Any]) -> dict[str, Any]:
-        def extract() -> dict[str, Any]:
+    async def _extract(self, query: str, options: dict[str, Any]) -> dict[str, Any] | None:
+        def extract() -> dict[str, Any] | None:
             with YoutubeDL(options) as ytdl:
                 return ytdl.extract_info(query, download=False)
 

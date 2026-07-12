@@ -20,6 +20,57 @@ FFMPEG_BEFORE_OPTIONS = (
 FFMPEG_OPTIONS = "-vn"
 
 
+class PlaybackStopped(RuntimeError):
+    pass
+
+
+class TrackQueue:
+    def __init__(self) -> None:
+        self._tracks: deque[Track] = deque()
+        self._available = asyncio.Condition()
+
+    async def put(self, track: Track) -> None:
+        async with self._available:
+            self._tracks.append(track)
+            self._available.notify()
+
+    async def get(self) -> Track:
+        async with self._available:
+            while not self._tracks:
+                await self._available.wait()
+
+            return self._tracks.popleft()
+
+    def qsize(self) -> int:
+        return len(self._tracks)
+
+    def empty(self) -> bool:
+        return not self._tracks
+
+    def snapshot(self) -> list[Track]:
+        return list(self._tracks)
+
+    def clear(self) -> int:
+        removed = len(self._tracks)
+        self._tracks.clear()
+        return removed
+
+    def remove(self, position: int) -> Track | None:
+        if position < 1 or position > len(self._tracks):
+            return None
+
+        tracks = list(self._tracks)
+        removed = tracks.pop(position - 1)
+        self._tracks = deque(tracks)
+        return removed
+
+    def shuffle(self) -> int:
+        tracks = list(self._tracks)
+        random.shuffle(tracks)
+        self._tracks = deque(tracks)
+        return len(tracks)
+
+
 class GuildMusicPlayer:
     def __init__(
         self,
@@ -32,7 +83,7 @@ class GuildMusicPlayer:
         self.guild = guild
         self.resolver = resolver
         self.settings = settings
-        self.queue: asyncio.Queue[Track] = asyncio.Queue()
+        self.queue = TrackQueue()
         self.current: Track | None = None
         self.current_stream: Stream | None = None
         self.voice_client: discord.VoiceClient | None = None
@@ -40,6 +91,7 @@ class GuildMusicPlayer:
         self.loop_current = False
         self.volume = 0.75
         self._skip_requested = False
+        self._stop_requested = False
         self._worker_task: asyncio.Task[None] | None = None
 
     @property
@@ -58,6 +110,7 @@ class GuildMusicPlayer:
         self.text_channel = channel
 
     async def enqueue(self, tracks: list[Track]) -> None:
+        self._stop_requested = False
         for track in tracks:
             await self.queue.put(track)
 
@@ -89,32 +142,16 @@ class GuildMusicPlayer:
         return self.loop_current
 
     def queue_snapshot(self) -> list[Track]:
-        return list(self.queue._queue)
+        return self.queue.snapshot()
 
     def clear_queue(self) -> int:
-        removed = 0
-        while not self.queue.empty():
-            self.queue.get_nowait()
-            self.queue.task_done()
-            removed += 1
-
-        return removed
+        return self.queue.clear()
 
     def remove_from_queue(self, position: int) -> Track | None:
-        if position < 1 or position > self.queue.qsize():
-            return None
-
-        queued_tracks = self.queue_snapshot()
-        removed = queued_tracks.pop(position - 1)
-        self.queue._queue = deque(queued_tracks)
-        self.queue.task_done()
-        return removed
+        return self.queue.remove(position)
 
     def shuffle_queue(self) -> int:
-        queued_tracks = self.queue_snapshot()
-        random.shuffle(queued_tracks)
-        self.queue._queue = deque(queued_tracks)
-        return len(queued_tracks)
+        return self.queue.shuffle()
 
     def set_volume(self, volume: float) -> float:
         self.volume = max(0.0, min(volume, 2.0))
@@ -127,12 +164,28 @@ class GuildMusicPlayer:
         return self.volume
 
     def stop_playback(self) -> bool:
+        has_active_track = bool(
+            self.current
+            or (
+                self.voice_client
+                and (self.voice_client.is_playing() or self.voice_client.is_paused())
+            )
+        )
         self.loop_current = False
         self.clear_queue()
-        return self.skip()
+
+        if not has_active_track:
+            return False
+
+        self._stop_requested = True
+        if self.skip():
+            return True
+
+        return True
 
     async def stop(self) -> None:
         self.loop_current = False
+        self._stop_requested = True
         self.clear_queue()
 
         current_task = asyncio.current_task()
@@ -173,6 +226,8 @@ class GuildMusicPlayer:
             while repeat_track:
                 try:
                     await self._play(track)
+                except PlaybackStopped:
+                    repeat_track = False
                 except ResolverError as exc:
                     await self._send_to_music_channel(
                         f"Nao consegui tocar **{track.title}**: {exc}"
@@ -195,13 +250,19 @@ class GuildMusicPlayer:
 
             self.current = None
             self.current_stream = None
-            self.queue.task_done()
+            self._stop_requested = False
 
     async def _play(self, track: Track) -> None:
         if not self.voice_client or not self.voice_client.is_connected():
             raise ResolverError("Nao estou conectado a um canal de voz.")
 
+        if self._stop_requested:
+            raise PlaybackStopped
+
         stream = await self.resolver.resolve_stream(track)
+        if self._stop_requested:
+            raise PlaybackStopped
+
         self.current_stream = stream
         audio = discord.FFmpegPCMAudio(
             stream.stream_url,
