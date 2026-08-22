@@ -21,6 +21,12 @@ SPOTIFY_URL_RE = re.compile(
     r"(?P<kind>track|album|playlist|artist)/(?P<id>[A-Za-z0-9]+)",
     re.IGNORECASE,
 )
+SPOTIFY_MARKET = "BR"
+YOUTUBE_STREAM_EXTRACTOR_ARGS = {
+    "youtube": {
+        "player_client": ["android"],
+    },
+}
 
 
 class ResolverError(RuntimeError):
@@ -67,6 +73,7 @@ class MusicResolver:
                 "noplaylist": True,
                 "quiet": True,
                 "no_warnings": True,
+                "extractor_args": YOUTUBE_STREAM_EXTRACTOR_ARGS,
             },
         )
         if data is None:
@@ -142,29 +149,42 @@ class MusicResolver:
         spotify_id = match.group("id")
 
         if kind == "artist":
+            artist = await asyncio.to_thread(self._spotify.artist, spotify_id)
+            artist_name = artist.get("name")
+            if not artist_name:
+                raise ResolverError("Nao consegui identificar esse artista no Spotify.")
+
             top_tracks = await asyncio.to_thread(
-                self._spotify.artist_top_tracks,
-                spotify_id,
-                country="BR",
+                self._spotify.search,
+                q=f'artist:"{artist_name}"',
+                type="track",
+                market=SPOTIFY_MARKET,
+                limit=min(self.settings.max_playlist_items, 10),
             )
             tracks = [
                 self._track_from_spotify(item, requested_by)
-                for item in top_tracks.get("tracks", [])[
-                    : self.settings.max_playlist_items
-                ]
+                for item in (top_tracks.get("tracks") or {}).get("items", [])
             ]
 
             if not tracks:
-                raise ResolverError("Nao encontrei musicas populares para esse artista.")
+                raise ResolverError("Nao encontrei musicas desse artista no Spotify.")
 
             return tracks
 
         if kind == "track":
-            track = await asyncio.to_thread(self._spotify.track, spotify_id)
+            track = await asyncio.to_thread(
+                self._spotify.track,
+                spotify_id,
+                market=SPOTIFY_MARKET,
+            )
             return [self._track_from_spotify(track, requested_by)]
 
         if kind == "album":
-            album = await asyncio.to_thread(self._spotify.album, spotify_id)
+            album = await asyncio.to_thread(
+                self._spotify.album,
+                spotify_id,
+                market=SPOTIFY_MARKET,
+            )
             return [
                 self._track_from_spotify(
                     item,
@@ -179,6 +199,7 @@ class MusicResolver:
             spotify_id,
             additional_types=("track",),
             limit=self.settings.max_playlist_items,
+            market=SPOTIFY_MARKET,
         )
         return [
             self._track_from_spotify(item["track"], requested_by)
